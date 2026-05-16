@@ -24,7 +24,7 @@ impl Cluster {
             .node_ids
             .iter()
             .map(|node_id| {
-                let (tx, rx) = mpsc::channel::<Message>(cluster_size);
+                let (tx, rx) = mpsc::channel::<Message>(cluster_size * 4);
                 debug!(node = %node_id, "created node channel");
                 (node_id.as_str(), rx, tx)
             })

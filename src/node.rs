@@ -1,7 +1,10 @@
 use core::time;
-use std::{collections::HashMap, pin::Pin, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    time::Duration,
+};
 
-use futures::future::join_all;
 use tokio::{sync::mpsc, time::Instant};
 use tracing::{Instrument, debug, info, info_span, trace, warn};
 
@@ -10,13 +13,21 @@ enum NodeState {
     Follower,
     Leader,
     Candidate,
+    Failed,
 }
 
 #[derive(Clone, Debug)]
-pub enum Message {
-    RequestVote { sender: String, term: usize },
-    Vote { sender: String, term: usize },
-    Heartbeat { sender: String, term: usize },
+pub enum MessageType {
+    RequestVote,
+    Vote,
+    Heartbeat,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    sender: String,
+    term: usize,
+    message_type: MessageType,
 }
 
 pub struct Node {
@@ -25,7 +36,7 @@ pub struct Node {
     txs: HashMap<String, mpsc::Sender<Message>>,
     state: NodeState,
     term: usize,
-    votes: usize,
+    votes: HashSet<String>,
     voted_for: Option<String>,
 }
 
@@ -46,18 +57,17 @@ impl Node {
             txs,
             state: NodeState::Follower,
             term: 0,
-            votes: 0,
+            votes: HashSet::new(),
             voted_for: None,
         }
     }
 
-    async fn broadcast(&mut self, message: Message) {
-        let futures = self.txs.values().map(|tx| {
-            let msg = message.clone();
-            async move { tx.send(msg).await }
-        });
-
-        join_all(futures).await;
+    fn broadcast(&mut self, message: Message) {
+        for (id, tx) in &self.txs {
+            if tx.try_send(message.clone()).is_err() {
+                debug!(id = id, "sending failed");
+            }
+        }
     }
 
     fn follower_timeout() -> time::Duration {
@@ -70,6 +80,14 @@ impl Node {
 
     fn candidate_timeout() -> time::Duration {
         time::Duration::from_millis(rand::random_range(200..=800))
+    }
+
+    fn leader_failure_delay() -> time::Duration {
+        time::Duration::from_millis(rand::random_range(2000..=20000))
+    }
+
+    fn quorum(&self) -> usize {
+        (self.txs.len() + 2).div_ceil(2)
     }
 
     fn reset_timers(
@@ -93,90 +111,113 @@ impl Node {
             let candidate_timeout = tokio::time::sleep(Self::candidate_timeout());
             tokio::pin!(candidate_timeout);
             let mut heartbeat_interval = tokio::time::interval(Self::heartbeat_interval());
-
-            let mut chaos_interval = tokio::time::interval(time::Duration::from_millis(200));
-            let chaos_chance = 0.005;
+            let recovery_timeout = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(recovery_timeout);
+            let leader_failure_timeout = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(leader_failure_timeout);
 
             loop {
                 tokio::select! {
-                    Some(message) = self.rx.recv() => {
-                        trace!(state = ?self.state, term = self.term, ?message, "received message");
-                        match message {
-                            Message::Heartbeat { sender, term } if term >= self.term => {
+                    Some(Message{sender, term, message_type}) = self.rx.recv() => {
+                        trace!(state = ?self.state, term = self.term, "received message");
+                        if self.state == NodeState::Failed {
+                            trace!(from = %sender, msg_term = term, msg_type = ?message_type, "node failed; dropping message");
+                            continue;
+                        }
+                        if term < self.term {
+                            continue;
+                        }
+                        if term > self.term {
+                            if self.state == NodeState::Leader {
+                                info!(term = self.term, new_term = term, "leader stepped down");
+                            }
+                            self.term = term;
+                            self.voted_for = None;
+                            self.votes.clear();
+                            self.state = NodeState::Follower;
+                        }
+                        match message_type {
+                            MessageType::Heartbeat => {
                                 trace!( from = %sender, new_term = term, old_term = self.term, "heartbeat accepted; resetting follower timeout");
                                 self.state = NodeState::Follower;
-                                if term > self.term {
-                                    self.voted_for = None;
-                                }
-                                self.term = term;
+                                self.votes.clear();
                                 Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
                             },
-                            Message::RequestVote { sender, term } if term >= self.term => {
-                                if term == self.term && self.voted_for.is_none() || term > self.term {
+                            MessageType::RequestVote => {
+                                if self.voted_for.is_none() {
                                     debug!( from = %sender, req_term = term, my_term = self.term, "granting vote");
                                     if let Some(tx) = self.txs.get(&sender) {
-                                        if let Err(err) = tx.send(Message::Vote { sender: self.id.clone(), term }).await {
+                                        if let Err(err) = tx.send(Message { sender: self.id.clone(), term, message_type: MessageType::Vote }).await {
                                             warn!(?err, "vote send failed");
                                         }
                                         self.state = NodeState::Follower;
                                         self.term = term;
                                         self.voted_for = Some(sender.clone());
+                                        self.votes.clear();
                                         Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
                                     }
                                 }
                             },
-                            Message::Vote { sender, term } if term > self.term && self.state == NodeState::Candidate => {
-                                debug!( from = %sender, req_term = term, my_term = self.term, "vote from higher term, stepping down");
-                                self.state = NodeState::Follower;
-                                self.term = term;
-                                self.voted_for = None;
-                                self.votes = 0;
-                                Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
-                            },
-                            Message::Vote { sender, term } if term == self.term && self.state == NodeState::Candidate => {
-                                self.votes += 1;
-                                debug!( from = %sender, term, votes = self.votes, quorum = (self.txs.len() + 2).div_ceil(2), "vote received");
-                                if self.votes >= (self.txs.len() + 2).div_ceil(2) {
-                                    info!( term = self.term, votes = self.votes, "became leader");
+                            MessageType::Vote if self.state == NodeState::Candidate => {
+                                if self.votes.insert(sender.clone()) {
+                                    debug!( from = %sender, term, votes = self.votes.len(), quorum = self.quorum(), "vote received");
+                                } else {
+                                    trace!( from = %sender, term, votes = self.votes.len(), "duplicate vote ignored");
+                                }
+                                if self.votes.len() >= self.quorum() {
+                                    info!( term = self.term, votes = self.votes.len(), "became leader");
                                     self.state = NodeState::Leader;
+                                    leader_failure_timeout
+                                        .as_mut()
+                                        .reset(Instant::now() + Self::leader_failure_delay());
                                 }
                                 Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
                             },
-                            _ => {
-                                trace!(state = ?self.state, term = self.term, "message ignored");
-                            }
+                            _ => {}
                         }
                     },
                     _ = &mut candidate_timeout, if self.state == NodeState::Candidate => {
                         info!( term = self.term, "candidate timeout elapsed; retrying election");
                         self.term += 1;
-                        self.votes = 1;
+                        self.votes.clear();
+                        self.votes.insert(self.id.clone());
                         self.voted_for = Some(self.id.clone());
-                        debug!( to = "all-peers", term = self.term, votes = self.votes, "broadcasting RequestVote");
-                        self.broadcast(Message::RequestVote { sender: self.id.clone(), term: self.term }).await;
+                        debug!( to = "all-peers", term = self.term, votes = self.votes.len(), "broadcasting RequestVote");
+                        self.broadcast(Message{ sender: self.id.clone(), term: self.term, message_type: MessageType::RequestVote });
                         Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
                     },
                     _ = heartbeat_interval.tick(), if self.state == NodeState::Leader => {
                         trace!( to = "all-peers", term = self.term, "sending heartbeat");
-                        self.broadcast(Message::Heartbeat { sender: self.id.clone(), term: self.term }).await;
+                        self.broadcast(Message{ sender: self.id.clone(), term: self.term , message_type: MessageType::Heartbeat});
                     },
                     _ = &mut follower_timeout, if self.state == NodeState::Follower => {
                         debug!( term = self.term, "leader timeout elapsed; starting election");
                         self.state = NodeState::Candidate;
                         self.term += 1;
-                        self.votes = 1;
+                        self.votes.clear();
+                        self.votes.insert(self.id.clone());
                         self.voted_for = Some(self.id.clone());
-                        debug!( to = "all-peers", term = self.term, votes = self.votes, "broadcasting RequestVote");
-                        self.broadcast(Message::RequestVote { sender: self.id.clone(), term: self.term }).await;
+                        debug!( to = "all-peers", term = self.term, votes = self.votes.len(), "broadcasting RequestVote");
+                        self.broadcast(Message { sender: self.id.clone(), term: self.term, message_type: MessageType::RequestVote });
                         Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
                     }
-                    _ = chaos_interval.tick(), if self.state == NodeState::Leader => {
-                        if chaos_chance >= rand::random() {
-                            info!( term = self.term, "leader failed");
+                    _ = &mut leader_failure_timeout, if self.state == NodeState::Leader => {
+                        info!( term = self.term, "leader failed");
+                        self.state = NodeState::Failed;
+                        self.votes.clear();
+                        recovery_timeout.as_mut().reset(
+                            Instant::now()
+                                + Duration::from_millis(rand::random_range(1000..=10000)),
+                        );
+                    },
+                    _ = &mut recovery_timeout, if self.state == NodeState::Failed => {
+                            let mut dropped = 0;
+                            while self.rx.try_recv().is_ok() {
+                                dropped += 1;
+                            }
+                            info!( term = self.term, dropped, "node recovered");
                             self.state = NodeState::Follower;
-                            tokio::time::sleep(Duration::from_millis(rand::random_range(1000..=10000))).await; // simulate downtime
                             Self::reset_timers(&mut follower_timeout, &mut candidate_timeout);
-                        }
                     }
                 }
             }
